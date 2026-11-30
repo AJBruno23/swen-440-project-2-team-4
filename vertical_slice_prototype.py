@@ -82,7 +82,7 @@ def extract_ocr_text(ocr_resp: requests.Response) -> str:
     return ocr_resp.text
 
 
-def ingest_one_from_dm() -> tuple[str, str, bytes]:
+def ingest_one_from_dm(exclude: set = frozenset()) -> tuple[str, str, bytes]:
     resp = requests.get(
         f"{DM_URL}/api/ListFiles",
         headers={"Accept": "application/json"},
@@ -93,7 +93,7 @@ def ingest_one_from_dm() -> tuple[str, str, bytes]:
 
     items = payload if isinstance(payload, list) else next((v for v in payload.values() if isinstance(v, list)), [])
     filenames = [extract_filename(item) for item in items]
-    supported = [f for f in filenames if os.path.splitext(f.lower())[1] in ALLOWED_EXT]
+    supported = [f for f in filenames if os.path.splitext(f.lower())[1] in ALLOWED_EXT and f not in exclude]
 
     # Prefer Page_001 (header/contact fields for ReadForm) over continuation pages like Page_002
     fname = next((f for f in supported if "page_001" in f.lower()), supported[0] if supported else None)
@@ -115,7 +115,6 @@ def process_queue_once(simulate_ocr_down: bool = False) -> None:
     remaining = []
     for doc_id in queue:
         rec = raw_db[doc_id]
-        rec["attempts"] += 1
         try:
             if simulate_ocr_down:
                 raise ConnectionError("Simulated OCR outage (503 Service Unavailable)")
@@ -148,6 +147,13 @@ def process_queue_once(simulate_ocr_down: bool = False) -> None:
 
         except Exception as err:
             rec["last_error"] = str(err)
+            outage = isinstance(err, (ConnectionError, requests.ConnectionError, requests.Timeout)) or (
+                isinstance(err, requests.HTTPError) and err.response is not None and err.response.status_code >= 500
+            )
+            if outage:
+                remaining.append(doc_id)  # Service unavailable: stay queued without using a retry
+                continue
+            rec["attempts"] += 1
             if rec["attempts"] >= MAX_RETRIES:
                 rec["status"] = "NEEDS_HR_REVIEW"
             else:
@@ -157,25 +163,49 @@ def process_queue_once(simulate_ocr_down: bool = False) -> None:
 
 
 if __name__ == "__main__":
-    bad_inputs = [
-        ("bad.pdf", b"%PDF-1.4 fake pdf content"),
-        ("spoofed.png", b"Plain text pretending to be a PNG"),
-    ]
-    rejected = 0
-    for bad_name, bad_bytes in bad_inputs:
-        try:
-            submit_document(bad_name, bad_bytes)
-        except ValueError as e:
-            rejected += 1
-            print(f"  Rejected: {e}")
+    NUM_SUBMISSIONS = 5
+    OUTAGE_PASSES = 3
 
-    doc_id, fname, img_bytes = ingest_one_from_dm()
+    def counts() -> dict:
+        c = {"WAITING_FOR_OCR": 0, "PROCESSED": 0, "NEEDS_HR_REVIEW": 0}
+        for rec in raw_db.values():
+            c[rec["status"]] = c.get(rec["status"], 0) + 1
+        return c
 
+    print("=== Intake: submitting scans ===")
+    doc_ids, submitted_names = [], set()
+    for _ in range(NUM_SUBMISSIONS):
+        doc_id, fname, img_bytes = ingest_one_from_dm(exclude=submitted_names)
+        submitted_names.add(fname)
+        doc_ids.append(doc_id)
+    _, dup = submit_document(raw_db[doc_ids[0]]["filename"], raw_db[doc_ids[0]]["bytes"])
+    print(f"  Submitted {len(doc_ids)} scans | resubmitted 1 duplicate -> detected={dup}")
+
+    print(f"\n=== OCR outage: {OUTAGE_PASSES} processing passes ===")
+    for i in range(1, OUTAGE_PASSES + 1):
+        process_queue_once(simulate_ocr_down=True)
+        print(f"  Pass {i}: {counts()} | queue={len(queue)}")
+    saved_during_outage = sum(1 for d in doc_ids if d in raw_db)
+
+    print("\n=== OCR recovered: 1 processing pass ===")
     t0 = time.perf_counter()
     process_queue_once(simulate_ocr_down=False)
     elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
-    print(
-        f"  After recovery ({elapsed_ms} ms): status={raw_db[doc_id]['status']} | "
-        f"raw_db={len(raw_db)} | applicant_db={len(applicant_db)}"
-    )
-    print("  Parsed fields:", applicant_db.get(doc_id))
+    c = counts()
+    print(f"  {c} | queue={len(queue)} | {elapsed_ms} ms")
+
+    total = len(doc_ids)
+    done = c["PROCESSED"] + c["NEEDS_HR_REVIEW"]
+    dupes = (len(raw_db) - total) + (len(applicant_db) - c["PROCESSED"])
+    print("\n=== Measured results ===")
+    for name, target, actual, ok in [
+        ("Saved to Raw DB during outage", "100%", f"{saved_during_outage}/{total}", saved_during_outage == total),
+        ("Processed or flagged for HR after recovery", "100%",
+         f"{done}/{total} ({c['PROCESSED']} processed, {c['NEEDS_HR_REVIEW']} HR)", done == total),
+        ("Duplicate records", "0", str(dupes), dupes == 0),
+    ]:
+        print(f"  {'PASS' if ok else 'FAIL'} | {name}: target {target}, actual {actual}")
+    print(f"  Recovery pass time: {elapsed_ms} ms")
+    for d in doc_ids:
+        if raw_db[d]["status"] != "PROCESSED":
+            print(f"  {raw_db[d]['filename']}: {raw_db[d]['status']} ({raw_db[d]['last_error']})")
