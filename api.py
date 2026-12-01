@@ -31,19 +31,20 @@ def add_cors_headers(response):
 def application_scan():
     # Expect a multipart/form-data upload with a file field named "file"
     if "file" not in request.files:
-        return jsonify(error="No file attached. Send a PNG as form field 'file'."), 400
+        return jsonify(error="No file attached. Send a PNG or JPG as form field 'file'."), 400
 
     file = request.files["file"]
     if file.filename == "":
         return jsonify(error="No file selected."), 400
 
-    # Verify the content is really a PNG (not just named .png)
+    # Check if provided file is a PNG so the correct file extension can be applied
     data = file.read()
-    if not data.startswith(PNG_SIGNATURE):
-        return jsonify(error="Invalid file. Only PNG images are accepted."), 400
+    file_extension = ".jpg"
+    if data.startswith(PNG_SIGNATURE):
+        file_extension = ".png"
 
     # Generate our own filename so client-supplied names can't cause path issues
-    filename = f"{uuid.uuid4().hex}.png"
+    filename = f"{uuid.uuid4().hex}{file_extension}"
     with open(os.path.join(IMAGES_DIR, filename), "wb") as f:
         f.write(data)
 
