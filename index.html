@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Job Application Intake Portal</title>
+</head>
+<body>
+  <h1>Job Application Intake Portal</h1>
+  <p>Select a PNG image of your application document and upload it for scanning.</p>
+
+  <input type="file" id="fileInput" accept="image/png">
+  <button id="uploadBtn">Upload</button>
+
+  <p id="status"></p>
+
+  <script>
+    var API_URL = "http://localhost/application_scan";
+
+    var fileInput = document.getElementById("fileInput");
+    var uploadBtn = document.getElementById("uploadBtn");
+    var statusEl = document.getElementById("status");
+
+    uploadBtn.addEventListener("click", async function () {
+      var file = fileInput.files[0];
+
+      if (!file) {
+        statusEl.textContent = "Please select a PNG image first.";
+        return;
+      }
+      if (file.type !== "image/png") {
+        statusEl.textContent = "Only PNG images are accepted.";
+        return;
+      }
+
+      var formData = new FormData();
+      formData.append("file", file); // field name must be "file"
+
+      uploadBtn.disabled = true;
+      statusEl.textContent = "Uploading...";
+
+      try {
+        var response = await fetch(API_URL, { method: "POST", body: formData });
+        var data = await response.json();
+
+        if (response.ok) {
+          statusEl.textContent = "Success: " + data.message + " (ID: " + data.filename + ")";
+          fileInput.value = "";
+        } else {
+          statusEl.textContent = "Error: " + data.error;
+        }
+      } catch (err) {
+        statusEl.textContent = "Could not reach the server. Is the API running?";
+      } finally {
+        uploadBtn.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>
