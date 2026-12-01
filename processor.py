@@ -1,7 +1,14 @@
 import hashlib
+import json
 import os
+import re
 import time
 import requests
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+# Pre-existing output directory. It is never deleted, cleared or recreated;
+# each processed applicant just adds a new JSON file to it.
+APPLICANT_DB_DIR = os.path.join(BASE_DIR, "applicant_db")
 
 DM_URL     = "https://seappserver1.se.rit.edu/DMService"
 OCR_URL    = "https://seappserver1.se.rit.edu/OCRService"
@@ -11,10 +18,12 @@ OCR_LIB     = "std"   # Change to "pro" if standard OCR output is noisy
 ALLOWED_EXT = {".png", ".jpg", ".jpeg"}
 MAX_RETRIES = 3
 
-raw_db = {}        # content_hash -> {filename, bytes, status, attempts, last_error}
+NUM_SUBMISSIONS = 5   # DM scans pulled per upload (in addition to the user's image)
+OUTAGE_PASSES = 3     # simulated OCR outage passes per upload
+
+raw_db = {}        # content_hash -> {filename, bytes, status, attempts, last_error, result_file}
 queue = []         # list of content_hashes waiting for processing
 applicant_db = {}  # content_hash -> parsed_fields (1:1 key prevents duplicates)
-
 
 def validate_file(filename: str, data: bytes) -> None:
     ext = os.path.splitext(filename.lower())[1]
@@ -39,6 +48,7 @@ def submit_document(filename: str, data: bytes) -> tuple[str, bool]:
         "status": "WAITING_FOR_OCR",
         "attempts": 0,
         "last_error": None,
+        "result_file": None,
     }
     queue.append(doc_id)
     return doc_id, False
@@ -111,6 +121,32 @@ def ingest_one_from_dm(exclude: set = frozenset()) -> tuple[str, str, bytes]:
     return doc_id, fname, data
 
 
+def pull_from_dm(submitted_names: set) -> tuple[str, str, bytes]:
+    """Pulls one DM scan, preferring files that earlier uploads have not ingested yet.
+    If every DM file has already been ingested, one is pulled again anyway
+    (content-hash dedupe in submit_document prevents duplicate records)."""
+    seen = {rec["filename"] for rec in raw_db.values()}
+    try:
+        return ingest_one_from_dm(exclude=set(submitted_names) | seen)
+    except RuntimeError:
+        return ingest_one_from_dm(exclude=set(submitted_names))
+
+
+def write_applicant_json(doc_id: str, filename: str, parsed) -> str:
+    """Writes the parser's JSON into applicant_db/ as a new file and returns its relative path.
+    The directory is only created if missing (never cleared) and an existing result file
+    is never overwritten."""
+    os.makedirs(APPLICANT_DB_DIR, exist_ok=True)
+    stem = re.sub(r"[^A-Za-z0-9._-]", "_", os.path.splitext(os.path.basename(filename))[0])
+    name = f"{stem}_{doc_id[:12]}.json"
+    try:
+        with open(os.path.join(APPLICANT_DB_DIR, name), "x", encoding="utf-8") as f:  # "x" = never overwrite
+            json.dump(parsed, f, indent=2, ensure_ascii=False)
+    except FileExistsError:
+        pass
+    return os.path.join(os.path.basename(APPLICANT_DB_DIR), name)
+
+
 def process_queue_once(simulate_ocr_down: bool = False) -> None:
     remaining = []
     for doc_id in queue:
@@ -145,6 +181,14 @@ def process_queue_once(simulate_ocr_down: bool = False) -> None:
             rec["status"] = "PROCESSED"
             rec["last_error"] = None
 
+            # Write the parsed JSON to applicant_db/. A disk problem must not undo a
+            # successful processing result, so it is handled separately.
+            try:
+                rec["result_file"] = write_applicant_json(doc_id, rec["filename"], applicant_db[doc_id])
+            except OSError as write_err:
+                rec["result_file"] = None
+                print(f"[applicant_db] Could not write result for {rec['filename']}: {write_err}")
+
         except Exception as err:
             rec["last_error"] = str(err)
             outage = isinstance(err, (ConnectionError, requests.ConnectionError, requests.Timeout)) or (
@@ -162,30 +206,59 @@ def process_queue_once(simulate_ocr_down: bool = False) -> None:
     queue[:] = remaining
 
 
-if __name__ == "__main__":
-    NUM_SUBMISSIONS = 5
-    OUTAGE_PASSES = 3
+def summarize_document(doc_id: str) -> dict:
+    """JSON-safe snapshot of one document's state (raw bytes are not included)."""
+    rec = raw_db[doc_id]
+    return {
+        "doc_id": doc_id,
+        "filename": rec["filename"],
+        "status": rec["status"],
+        "attempts": rec["attempts"],
+        "last_error": rec["last_error"],
+        "result_file": rec["result_file"],
+        "parsed": applicant_db.get(doc_id),
+    }
 
+
+def run_pipeline(filename: str, data: bytes) -> dict:
+    """Runs the full intake / outage-test / recovery sequence for one user upload.
+    Called by the API for every uploaded file; nothing runs when this module is executed directly.
+
+    Raises ValueError if the uploaded file is not a valid .png/.jpg.
+    A DM service failure does not abort the run: it is reported under "submitted"."dm_error".
+    """
     def counts() -> dict:
         c = {"WAITING_FOR_OCR": 0, "PROCESSED": 0, "NEEDS_HR_REVIEW": 0}
-        for rec in raw_db.values():
-            c[rec["status"]] = c.get(rec["status"], 0) + 1
+        for d in run_ids:
+            c[raw_db[d]["status"]] = c.get(raw_db[d]["status"], 0) + 1
         return c
 
     print("=== Intake: submitting scans ===")
-    doc_ids, submitted_names = [], set()
+    # The user's image goes in first so it is saved even if the DM service fails.
+    upload_id, upload_dup = submit_document(filename, data)
+    doc_ids, submitted_names, dm_files, dm_error = [upload_id], {filename}, [], None
     for _ in range(NUM_SUBMISSIONS):
-        doc_id, fname, img_bytes = ingest_one_from_dm(exclude=submitted_names)
+        try:
+            doc_id, fname, _bytes = pull_from_dm(submitted_names)
+        except Exception as err:
+            dm_error = str(err)
+            print(f"[DMService] Ingest failed: {dm_error}")
+            break
         submitted_names.add(fname)
         doc_ids.append(doc_id)
+        dm_files.append(fname)
+    run_ids = list(dict.fromkeys(doc_ids))  # unique, order preserved
     _, dup = submit_document(raw_db[doc_ids[0]]["filename"], raw_db[doc_ids[0]]["bytes"])
     print(f"  Submitted {len(doc_ids)} scans | resubmitted 1 duplicate -> detected={dup}")
 
     print(f"\n=== OCR outage: {OUTAGE_PASSES} processing passes ===")
+    outage_log = []
     for i in range(1, OUTAGE_PASSES + 1):
         process_queue_once(simulate_ocr_down=True)
-        print(f"  Pass {i}: {counts()} | queue={len(queue)}")
-    saved_during_outage = sum(1 for d in doc_ids if d in raw_db)
+        c = counts()
+        print(f"  Pass {i}: {c} | queue={len(queue)}")
+        outage_log.append({"pass": i, "counts": c, "queue": len(queue)})
+    saved_during_outage = sum(1 for d in run_ids if d in raw_db)
 
     print("\n=== OCR recovered: 1 processing pass ===")
     t0 = time.perf_counter()
@@ -194,18 +267,40 @@ if __name__ == "__main__":
     c = counts()
     print(f"  {c} | queue={len(queue)} | {elapsed_ms} ms")
 
-    total = len(doc_ids)
+    total = len(run_ids)
     done = c["PROCESSED"] + c["NEEDS_HR_REVIEW"]
-    dupes = (len(raw_db) - total) + (len(applicant_db) - c["PROCESSED"])
+    # State persists across uploads, so duplicates are checked as invariants of the
+    # whole store: no content stored twice, nothing queued twice, and exactly one
+    # applicant record per PROCESSED document.
+    raw_dupes = len(raw_db) - len({hashlib.sha256(r["bytes"]).hexdigest() for r in raw_db.values()})
+    queue_dupes = len(queue) - len(set(queue))
+    processed_total = sum(1 for r in raw_db.values() if r["status"] == "PROCESSED")
+    dupes = raw_dupes + queue_dupes + (len(applicant_db) - processed_total)
+
     print("\n=== Measured results ===")
+    checks = []
     for name, target, actual, ok in [
         ("Saved to Raw DB during outage", "100%", f"{saved_during_outage}/{total}", saved_during_outage == total),
         ("Processed or flagged for HR after recovery", "100%",
-         f"{done}/{total} ({c['PROCESSED']} processed, {c['NEEDS_HR_REVIEW']} HR)", done == total),
+            f"{done}/{total} ({c['PROCESSED']} processed, {c['NEEDS_HR_REVIEW']} HR)", done == total),
         ("Duplicate records", "0", str(dupes), dupes == 0),
     ]:
         print(f"  {'PASS' if ok else 'FAIL'} | {name}: target {target}, actual {actual}")
+        checks.append({"name": name, "target": target, "actual": actual, "passed": ok})
     print(f"  Recovery pass time: {elapsed_ms} ms")
-    for d in doc_ids:
+    for d in run_ids:
         if raw_db[d]["status"] != "PROCESSED":
             print(f"  {raw_db[d]['filename']}: {raw_db[d]['status']} ({raw_db[d]['last_error']})")
+
+    return {
+        "submitted": {
+            "uploaded": {**summarize_document(upload_id), "duplicate": upload_dup},
+            "dm_files": dm_files,
+            "dm_error": dm_error,
+            "duplicate_resubmit_detected": dup,
+        },
+        "outage_passes": outage_log,
+        "recovery": {"counts": c, "queue_remaining": len(queue), "elapsed_ms": elapsed_ms},
+        "checks": checks,
+        "documents": [summarize_document(d) for d in run_ids],
+    }
