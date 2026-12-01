@@ -6,7 +6,7 @@
 </head>
 <body>
   <h1>Job Application Intake Portal</h1>
-  <p>Select a PNG image of your application document and upload it for scanning.</p>
+  <p>Select a PNG or JPG image of your application document and upload it for scanning.</p>
 
   <input type="file" id="fileInput" accept="image/png">
   <button id="uploadBtn">Upload</button>
@@ -24,11 +24,11 @@
       var file = fileInput.files[0];
 
       if (!file) {
-        statusEl.textContent = "Please select a PNG image first.";
+        statusEl.textContent = "Please select an image first.";
         return;
       }
-      if (file.type !== "image/png") {
-        statusEl.textContent = "Only PNG images are accepted.";
+      if (file.type !== "image/png" && file.type !== "image/jpg" && file.type !== "image/jpeg") {
+        statusEl.textContent = "Only PNG and JPG images are accepted.";
         return;
       }
 
