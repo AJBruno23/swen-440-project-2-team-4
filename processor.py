@@ -227,81 +227,80 @@ def run_pipeline(filename: str, data: bytes) -> dict:
     Raises ValueError if the uploaded file is not a valid .png/.jpg.
     A DM service failure does not abort the run: it is reported under "submitted"."dm_error".
     """
-    with _lock:
-        def counts() -> dict:
-            c = {"WAITING_FOR_OCR": 0, "PROCESSED": 0, "NEEDS_HR_REVIEW": 0}
-            for d in run_ids:
-                c[raw_db[d]["status"]] = c.get(raw_db[d]["status"], 0) + 1
-            return c
-
-        print("=== Intake: submitting scans ===")
-        # The user's image goes in first so it is saved even if the DM service fails.
-        upload_id, upload_dup = submit_document(filename, data)
-        doc_ids, submitted_names, dm_files, dm_error = [upload_id], {filename}, [], None
-        for _ in range(NUM_SUBMISSIONS):
-            try:
-                doc_id, fname, _bytes = pull_from_dm(submitted_names)
-            except Exception as err:
-                dm_error = str(err)
-                print(f"[DMService] Ingest failed: {dm_error}")
-                break
-            submitted_names.add(fname)
-            doc_ids.append(doc_id)
-            dm_files.append(fname)
-        run_ids = list(dict.fromkeys(doc_ids))  # unique, order preserved
-        _, dup = submit_document(raw_db[doc_ids[0]]["filename"], raw_db[doc_ids[0]]["bytes"])
-        print(f"  Submitted {len(doc_ids)} scans | resubmitted 1 duplicate -> detected={dup}")
-
-        print(f"\n=== OCR outage: {OUTAGE_PASSES} processing passes ===")
-        outage_log = []
-        for i in range(1, OUTAGE_PASSES + 1):
-            process_queue_once(simulate_ocr_down=True)
-            c = counts()
-            print(f"  Pass {i}: {c} | queue={len(queue)}")
-            outage_log.append({"pass": i, "counts": c, "queue": len(queue)})
-        saved_during_outage = sum(1 for d in run_ids if d in raw_db)
-
-        print("\n=== OCR recovered: 1 processing pass ===")
-        t0 = time.perf_counter()
-        process_queue_once(simulate_ocr_down=False)
-        elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
-        c = counts()
-        print(f"  {c} | queue={len(queue)} | {elapsed_ms} ms")
-
-        total = len(run_ids)
-        done = c["PROCESSED"] + c["NEEDS_HR_REVIEW"]
-        # State persists across uploads, so duplicates are checked as invariants of the
-        # whole store: no content stored twice, nothing queued twice, and exactly one
-        # applicant record per PROCESSED document.
-        raw_dupes = len(raw_db) - len({hashlib.sha256(r["bytes"]).hexdigest() for r in raw_db.values()})
-        queue_dupes = len(queue) - len(set(queue))
-        processed_total = sum(1 for r in raw_db.values() if r["status"] == "PROCESSED")
-        dupes = raw_dupes + queue_dupes + (len(applicant_db) - processed_total)
-
-        print("\n=== Measured results ===")
-        checks = []
-        for name, target, actual, ok in [
-            ("Saved to Raw DB during outage", "100%", f"{saved_during_outage}/{total}", saved_during_outage == total),
-            ("Processed or flagged for HR after recovery", "100%",
-             f"{done}/{total} ({c['PROCESSED']} processed, {c['NEEDS_HR_REVIEW']} HR)", done == total),
-            ("Duplicate records", "0", str(dupes), dupes == 0),
-        ]:
-            print(f"  {'PASS' if ok else 'FAIL'} | {name}: target {target}, actual {actual}")
-            checks.append({"name": name, "target": target, "actual": actual, "passed": ok})
-        print(f"  Recovery pass time: {elapsed_ms} ms")
+    def counts() -> dict:
+        c = {"WAITING_FOR_OCR": 0, "PROCESSED": 0, "NEEDS_HR_REVIEW": 0}
         for d in run_ids:
-            if raw_db[d]["status"] != "PROCESSED":
-                print(f"  {raw_db[d]['filename']}: {raw_db[d]['status']} ({raw_db[d]['last_error']})")
+            c[raw_db[d]["status"]] = c.get(raw_db[d]["status"], 0) + 1
+        return c
 
-        return {
-            "submitted": {
-                "uploaded": {**summarize_document(upload_id), "duplicate": upload_dup},
-                "dm_files": dm_files,
-                "dm_error": dm_error,
-                "duplicate_resubmit_detected": dup,
-            },
-            "outage_passes": outage_log,
-            "recovery": {"counts": c, "queue_remaining": len(queue), "elapsed_ms": elapsed_ms},
-            "checks": checks,
-            "documents": [summarize_document(d) for d in run_ids],
-        }
+    print("=== Intake: submitting scans ===")
+    # The user's image goes in first so it is saved even if the DM service fails.
+    upload_id, upload_dup = submit_document(filename, data)
+    doc_ids, submitted_names, dm_files, dm_error = [upload_id], {filename}, [], None
+    for _ in range(NUM_SUBMISSIONS):
+        try:
+            doc_id, fname, _bytes = pull_from_dm(submitted_names)
+        except Exception as err:
+            dm_error = str(err)
+            print(f"[DMService] Ingest failed: {dm_error}")
+            break
+        submitted_names.add(fname)
+        doc_ids.append(doc_id)
+        dm_files.append(fname)
+    run_ids = list(dict.fromkeys(doc_ids))  # unique, order preserved
+    _, dup = submit_document(raw_db[doc_ids[0]]["filename"], raw_db[doc_ids[0]]["bytes"])
+    print(f"  Submitted {len(doc_ids)} scans | resubmitted 1 duplicate -> detected={dup}")
+
+    print(f"\n=== OCR outage: {OUTAGE_PASSES} processing passes ===")
+    outage_log = []
+    for i in range(1, OUTAGE_PASSES + 1):
+        process_queue_once(simulate_ocr_down=True)
+        c = counts()
+        print(f"  Pass {i}: {c} | queue={len(queue)}")
+        outage_log.append({"pass": i, "counts": c, "queue": len(queue)})
+    saved_during_outage = sum(1 for d in run_ids if d in raw_db)
+
+    print("\n=== OCR recovered: 1 processing pass ===")
+    t0 = time.perf_counter()
+    process_queue_once(simulate_ocr_down=False)
+    elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
+    c = counts()
+    print(f"  {c} | queue={len(queue)} | {elapsed_ms} ms")
+
+    total = len(run_ids)
+    done = c["PROCESSED"] + c["NEEDS_HR_REVIEW"]
+    # State persists across uploads, so duplicates are checked as invariants of the
+    # whole store: no content stored twice, nothing queued twice, and exactly one
+    # applicant record per PROCESSED document.
+    raw_dupes = len(raw_db) - len({hashlib.sha256(r["bytes"]).hexdigest() for r in raw_db.values()})
+    queue_dupes = len(queue) - len(set(queue))
+    processed_total = sum(1 for r in raw_db.values() if r["status"] == "PROCESSED")
+    dupes = raw_dupes + queue_dupes + (len(applicant_db) - processed_total)
+
+    print("\n=== Measured results ===")
+    checks = []
+    for name, target, actual, ok in [
+        ("Saved to Raw DB during outage", "100%", f"{saved_during_outage}/{total}", saved_during_outage == total),
+        ("Processed or flagged for HR after recovery", "100%",
+            f"{done}/{total} ({c['PROCESSED']} processed, {c['NEEDS_HR_REVIEW']} HR)", done == total),
+        ("Duplicate records", "0", str(dupes), dupes == 0),
+    ]:
+        print(f"  {'PASS' if ok else 'FAIL'} | {name}: target {target}, actual {actual}")
+        checks.append({"name": name, "target": target, "actual": actual, "passed": ok})
+    print(f"  Recovery pass time: {elapsed_ms} ms")
+    for d in run_ids:
+        if raw_db[d]["status"] != "PROCESSED":
+            print(f"  {raw_db[d]['filename']}: {raw_db[d]['status']} ({raw_db[d]['last_error']})")
+
+    return {
+        "submitted": {
+            "uploaded": {**summarize_document(upload_id), "duplicate": upload_dup},
+            "dm_files": dm_files,
+            "dm_error": dm_error,
+            "duplicate_resubmit_detected": dup,
+        },
+        "outage_passes": outage_log,
+        "recovery": {"counts": c, "queue_remaining": len(queue), "elapsed_ms": elapsed_ms},
+        "checks": checks,
+        "documents": [summarize_document(d) for d in run_ids],
+    }

@@ -3,12 +3,12 @@ import uuid
 
 from flask import Flask, jsonify, request, send_from_directory
 
-from vertical_slice_prototype import run_pipeline
+from processor import run_pipeline
 
 app = Flask(__name__)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-IMAGES_DIR = os.path.join(BASE_DIR, "images")
+IMAGES_DIR = os.path.join(BASE_DIR, "raw_db")
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"  # first 8 bytes of every valid PNG
 
 os.makedirs(IMAGES_DIR, exist_ok=True)
